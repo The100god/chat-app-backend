@@ -301,6 +301,30 @@ const DEFAULT_GAMES_METADATA = [
     maximumLevel: 20,
     baseTimeSec: 60,
   },
+  {
+    gameId: "match_draw",
+    title: "Match & Draw",
+    category: "casual",
+    icon: "sparkles",
+    description: "Play a card matching the active rank or suit, or draw from the deck. Empty your hand first to win!",
+    isStarter: false,
+    enabled: true,
+    order: 8,
+    rules: {
+      participationPoints: 20,
+      winBonusPoints: 50,
+      streakBonusMultiplier: 1.15,
+      requiredEligiblePlaySec: 5,
+      minMovesBeforeComplete: 2,
+    },
+    unlockRequirements: {
+      pointsRequired: 0,
+      requiredPreviousGames: [],
+    },
+    startingLevel: 1,
+    maximumLevel: 20,
+    baseTimeSec: 30,
+  },
 ];
 
 /**
@@ -310,6 +334,29 @@ async function seedGamificationConfigs() {
   try {
     const existingCount = await GameGamificationConfig.countDocuments();
     if (existingCount > 0) {
+      // Ensure newly added games like match_draw exist on older databases
+      for (const meta of DEFAULT_GAMES_METADATA) {
+        const exists = await GameGamificationConfig.findOne({ gameId: meta.gameId }).select("_id").lean();
+        if (!exists) {
+          const levelConfigs = generate20LevelConfigs(meta.gameId, meta.baseTimeSec);
+          await GameGamificationConfig.create({
+            gameId: meta.gameId,
+            title: meta.title,
+            category: meta.category,
+            icon: meta.icon,
+            description: meta.description,
+            isStarter: meta.isStarter,
+            enabled: meta.enabled,
+            order: meta.order,
+            rules: meta.rules,
+            unlockRequirements: meta.unlockRequirements,
+            startingLevel: meta.startingLevel,
+            maximumLevel: meta.maximumLevel,
+            levelConfigs,
+            updatedBy: "system",
+          });
+        }
+      }
       return;
     }
 

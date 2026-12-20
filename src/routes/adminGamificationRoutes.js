@@ -1,7 +1,8 @@
 const express = require("express");
 const router = express.Router();
 const crypto = require("crypto");
-const { adminProtect } = require("../middleware/adminAuth");
+const { adminProtect, requirePermission } = require("../middleware/adminAuth");
+const AdminAuditLog = require("../models/AdminAuditLog");
 const GameGamificationConfig = require("../models/GameGamificationConfig");
 const GamificationConfigVersion = require("../models/GamificationConfigVersion");
 const PointTransaction = require("../models/PointTransaction");
@@ -39,7 +40,7 @@ router.get("/config", adminProtect, async (req, res) => {
  * PUT /api/admin/gamification/games/:gameId
  * Update an existing game configuration, rules, unlock requirements, or 20 level matrix
  */
-router.put("/games/:gameId", adminProtect, async (req, res) => {
+router.put("/games/:gameId", adminProtect, requirePermission("config.update"), async (req, res) => {
   try {
     const { gameId } = req.params;
     const updates = req.body;
@@ -80,6 +81,20 @@ router.put("/games/:gameId", adminProtect, async (req, res) => {
 
     await existing.save();
 
+    await AdminAuditLog.create({
+      adminId: req.admin?._id || null,
+      adminEmail: req.admin?.email || "admin",
+      action: "GAMIFICATION_GAME_UPDATED",
+      category: "gamification",
+      details: { gameId, enabled: existing.enabled, isStarter: existing.isStarter },
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+    });
+
+    if (req.io) {
+      req.io.emit("gamification:config_updated", { gameId, updatedAt: existing.updatedAt });
+    }
+
     res.json({
       success: true,
       message: `Game ${gameId} updated successfully`,
@@ -96,7 +111,7 @@ router.put("/games/:gameId", adminProtect, async (req, res) => {
  * Automatically generates a balanced difficulty curve (Levels 1 to 20)
  * for time, grid, and courtyard obstacles
  */
-router.post("/games/:gameId/generate-curve", adminProtect, async (req, res) => {
+router.post("/games/:gameId/generate-curve", adminProtect, requirePermission("config.update"), async (req, res) => {
   try {
     const { gameId } = req.params;
     const { baseTimeSec = 30 } = req.body;
@@ -110,6 +125,20 @@ router.post("/games/:gameId/generate-curve", adminProtect, async (req, res) => {
     game.levelConfigs = newLevelConfigs;
     game.updatedBy = req.admin?.username || "admin";
     await game.save();
+
+    await AdminAuditLog.create({
+      adminId: req.admin?._id || null,
+      adminEmail: req.admin?.email || "admin",
+      action: "GAMIFICATION_CURVE_GENERATED",
+      category: "gamification",
+      details: { gameId, baseTimeSec: Number(baseTimeSec) || 30 },
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+    });
+
+    if (req.io) {
+      req.io.emit("gamification:config_updated", { gameId, updatedAt: new Date() });
+    }
 
     res.json({
       success: true,
@@ -126,7 +155,7 @@ router.post("/games/:gameId/generate-curve", adminProtect, async (req, res) => {
  * POST /api/admin/gamification/publish
  * Publish all current game configurations as an immutable version snapshot
  */
-router.post("/publish", adminProtect, async (req, res) => {
+router.post("/publish", adminProtect, requirePermission("config.update"), async (req, res) => {
   try {
     const { changelog = "Published gamification settings" } = req.body;
     const currentConfigs = await GameGamificationConfig.find().lean();
@@ -150,6 +179,20 @@ router.post("/publish", adminProtect, async (req, res) => {
       snapshot: currentConfigs,
       changelog,
     });
+
+    await AdminAuditLog.create({
+      adminId: req.admin?._id || null,
+      adminEmail: req.admin?.email || "admin",
+      action: "GAMIFICATION_PUBLISHED",
+      category: "gamification",
+      details: { version: nextVersion, changelog },
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+    });
+
+    if (req.io) {
+      req.io.emit("gamification:config_updated", { version: nextVersion, updatedAt: versionDoc.publishedAt });
+    }
 
     res.json({
       success: true,
@@ -184,7 +227,7 @@ router.get("/versions", adminProtect, async (req, res) => {
  * POST /api/admin/gamification/rollback/:version
  * Rollback current configurations to a historical snapshot
  */
-router.post("/rollback/:version", adminProtect, async (req, res) => {
+router.post("/rollback/:version", adminProtect, requirePermission("config.update"), async (req, res) => {
   try {
     const targetVersion = Number(req.params.version);
     const targetDoc = await GamificationConfigVersion.findOne({ version: targetVersion });
@@ -207,6 +250,20 @@ router.post("/rollback/:version", adminProtect, async (req, res) => {
     targetDoc.publishedAt = new Date();
     targetDoc.publishedBy = `${req.admin?.username || "admin"} (rollback)`;
     await targetDoc.save();
+
+    await AdminAuditLog.create({
+      adminId: req.admin?._id || null,
+      adminEmail: req.admin?.email || "admin",
+      action: "GAMIFICATION_ROLLBACK",
+      category: "gamification",
+      details: { targetVersion },
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+    });
+
+    if (req.io) {
+      req.io.emit("gamification:config_updated", { version: targetVersion, rollback: true, updatedAt: targetDoc.publishedAt });
+    }
 
     res.json({
       success: true,
@@ -351,7 +408,7 @@ router.get("/ledger", adminProtect, async (req, res) => {
  * POST /api/admin/gamification/adjust-points
  * Manually award or deduct points for a pair/user with audit logging
  */
-router.post("/adjust-points", adminProtect, async (req, res) => {
+router.post("/adjust-points", adminProtect, requirePermission("config.update"), async (req, res) => {
   try {
     const { pairId, userId, points, reason = "Admin manual adjustment" } = req.body;
 
@@ -391,6 +448,16 @@ router.post("/adjust-points", adminProtect, async (req, res) => {
       { $inc: { lifetimeEarnedPoints: points } },
       { upsert: true }
     );
+
+    await AdminAuditLog.create({
+      adminId: req.admin?._id || null,
+      adminEmail: req.admin?.email || "admin",
+      action: "GAMIFICATION_POINTS_ADJUSTED",
+      category: "gamification",
+      details: { pairId, userId, points, reason },
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+    });
 
     res.json({
       success: true,

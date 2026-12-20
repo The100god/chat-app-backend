@@ -15,6 +15,7 @@ const adminRoutes = require("./routes/adminRoutes");
 const { getPublicConfig } = require("./controllers/adminController");
 const { initializeSocket } = require("./utils/socketManager");
 const activityLogger = require("./middleware/activityLogger");
+const { maintenanceGuard, requireFeature } = require("./utils/configGuard");
 const cookieParser = require("cookie-parser");
 const helmet = require("helmet");
 const mongoSanitize = require("express-mongo-sanitize");
@@ -138,6 +139,9 @@ app.use((req, res, next) => {
 // Attach User API Activity Logger (Monitoring & 15-day TTL log system)
 app.use(activityLogger);
 
+// Enforce Maintenance Mode globally (exempts /api/health, /api/config/public, /api/admin, /uploads)
+app.use(maintenanceGuard);
+
 // Rate limiting configuration
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -155,7 +159,7 @@ const { uploadMediaToCloudinary, uploadUrlToCloudinary } = require("./utils/clou
 app.use("/uploads", cors(), express.static(path.join(__dirname, "../uploads")));
 
 // Direct Media Upload Endpoint for Watch & Listen Together (Cloudinary + MongoDB)
-app.post("/api/upload", upload.single("file"), async (req, res) => {
+app.post("/api/upload", requireFeature("feature_media_sharing"), upload.single("file"), async (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: "No file uploaded" });
   }
@@ -174,7 +178,7 @@ app.post("/api/upload", upload.single("file"), async (req, res) => {
 });
 
 // Remote URL Upload Endpoint for Watch & Listen Together (Cloudinary + MongoDB)
-app.post("/api/upload-url", express.json(), async (req, res) => {
+app.post("/api/upload-url", requireFeature("feature_media_sharing"), express.json(), async (req, res) => {
   const { url, roomId, title } = req.body;
   if (!url) {
     return res.status(400).json({ error: "No URL provided" });
@@ -198,6 +202,9 @@ app.use("/api/groups", groupRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/gamification", require("./routes/gamificationRoutes"));
 app.use("/api/admin/gamification", require("./routes/adminGamificationRoutes"));
+app.use("/api/together", require("./routes/cardGameRoutes"));
+app.use("/api/admin/card-games", require("./routes/adminCardGameRoutes"));
+app.use("/api/admin/points", require("./routes/adminPointsRoutes"));
 app.get("/api/config/public", getPublicConfig);
 
 // Health check endpoint
@@ -231,6 +238,8 @@ mongoose
     try {
       const { seedGamificationConfigs } = require("./utils/gamificationSeeder");
       await seedGamificationConfigs();
+      const { ensureDefaultCardGamesSeeded } = require("./services/cardRewardService");
+      await ensureDefaultCardGamesSeeded();
     } catch (seedErr) {
       console.error("Notice: Gamification seeder note:", seedErr.message);
     }

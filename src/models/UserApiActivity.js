@@ -70,7 +70,6 @@ const userApiActivitySchema = new Schema(
     requestId: {
       type: String,
       required: true,
-      index: true,
     },
     sessionIdHash: {
       type: String,
@@ -116,7 +115,6 @@ const userApiActivitySchema = new Schema(
     expiresAt: {
       type: Date,
       required: true,
-      index: { expires: 0 },
     },
   },
   {

@@ -14,9 +14,10 @@ const {
   LeaveGroup,
   DeleteGroup,
 } = require("../controllers/groupController")
+const { requireFeature } = require("../utils/configGuard")
 
-router.post("/create-group", CreateGroup)
-router.post("/send-group-message", SendGroupMessageToDb)
+router.post("/create-group", requireFeature("feature_group_chat"), CreateGroup)
+router.post("/send-group-message", requireFeature("feature_group_chat"), SendGroupMessageToDb)
 router.get("/:userId", GetAllGroups)
 router.get("/group-message/:groupId", GetGroupMessages)
 router.get("/details/:groupId", GetGroupDetails)

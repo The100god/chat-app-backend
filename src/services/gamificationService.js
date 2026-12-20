@@ -183,6 +183,15 @@ async function getPairGamificationState(userA, userB) {
   // 1. Evaluate & guarantee unlock states
   await evaluatePairUnlocks(pairId, memberUserIds);
 
+  // Check Admin Feature Flag: if Game Point Locks is disabled, treat all games as unlocked
+  // without overwriting persisted PairGameProgress lock states.
+  let pointLocksEnabled = true;
+  try {
+    const { getPublicConfigData, isFeatureEnabled } = require("../utils/configGuard");
+    const sysConfig = await getPublicConfigData();
+    pointLocksEnabled = isFeatureEnabled(sysConfig?.features, "feature_game_point_locks");
+  } catch {}
+
   // 2. Fetch fresh data
   const summary = await PairGamificationSummary.findOne({ pairId }).lean();
   const progressList = await PairGameProgress.find({ pairId }).lean();
@@ -244,7 +253,7 @@ async function getPairGamificationState(userA, userB) {
       description: cfg.description,
       isStarter: !!cfg.isStarter,
       order: cfg.order,
-      isUnlocked: !!prog?.isUnlocked,
+      isUnlocked: pointLocksEnabled ? !!prog?.isUnlocked : true,
       unlockedAt: prog?.unlockedAt || null,
       currentLevel,
       highestLevelAchieved: prog?.highestLevelAchieved || 1,
@@ -391,9 +400,16 @@ async function processMatchCompletion({
     let totalMatchPoints = 0;
 
     // 3. Award points & create ledger records for each participant
+    // Rule: Winner gets win bonus points; participation points are awarded ONLY ONCE
+    // for the first time a player plays in this pair (not on every subsequent match).
     for (const pId of [String(userA), String(userB)]) {
       const isWinner = winnerId && String(winnerId) === String(pId);
-      const earnedParticipation = participationPts;
+      const alreadyGotParticipation = await PointTransaction.exists({
+        pairId,
+        userId: pId,
+        type: "participation",
+      });
+      const earnedParticipation = alreadyGotParticipation ? 0 : participationPts;
       const earnedWinBonus = isWinner ? winBonusPts : 0;
       const userTotalEarned = earnedParticipation + earnedWinBonus;
       totalMatchPoints += userTotalEarned;
@@ -406,27 +422,30 @@ async function processMatchCompletion({
         totalEarned: userTotalEarned,
       };
 
-      // Create participation transaction
-      await PointTransaction.create({
-        transactionId: `tx_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
-        matchId: generatedMatchId,
-        pairId,
-        userId: pId,
-        gameId: normGameId,
-        type: "participation",
-        points: earnedParticipation,
-        levelAtMatch: currentLevel,
-        metadata: {
-          roomId,
-          opponentId: String(pId) === String(userA) ? String(userB) : String(userA),
-          durationSec,
-          movesCount,
-          ...metadata,
-        },
-      });
+      // Create participation transaction only once (first time playing together)
+      if (earnedParticipation > 0) {
+        await PointTransaction.create({
+          transactionId: `tx_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
+          matchId: generatedMatchId,
+          pairId,
+          userId: pId,
+          gameId: normGameId,
+          type: "participation",
+          points: earnedParticipation,
+          levelAtMatch: currentLevel,
+          metadata: {
+            roomId,
+            opponentId: String(pId) === String(userA) ? String(userB) : String(userA),
+            durationSec,
+            movesCount,
+            firstTimeOnly: true,
+            ...metadata,
+          },
+        });
+      }
 
       // Create win bonus transaction if winner
-      if (isWinner) {
+      if (isWinner && earnedWinBonus > 0) {
         await PointTransaction.create({
           transactionId: `tx_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
           matchId: generatedMatchId,
@@ -499,6 +518,7 @@ async function processMatchCompletion({
     }
     progress.lastPlayedAt = new Date();
     progress.levelStats = currentLevelStats;
+    progress.markModified("levelStats");
     await progress.save();
 
     // 5. Update PairGamificationSummary
@@ -561,9 +581,9 @@ async function processMatchCompletion({
  */
 async function getUserGamification(userId) {
   if (!userId) return null;
-  let userStats = await UserGamification.findOne({ userId: String(userId) }).lean();
+  const userStats = await UserGamification.findOne({ userId: String(userId) }).lean();
   if (!userStats) {
-    userStats = {
+    return {
       userId: String(userId),
       lifetimeEarnedPoints: 0,
       lifetimeWins: 0,
