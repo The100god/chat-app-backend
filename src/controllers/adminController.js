@@ -7,14 +7,14 @@ const Group = require("../models/Group");
 const defaultConfigs = require("../config/defaultAdminConfigs");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
-
-// In-memory config cache for ultra-fast public endpoint response
-let cachedPublicConfig = null;
-let lastCacheTime = 0;
-const CACHE_TTL_MS = 60 * 1000; // 1 minute
+const {
+  getPublicConfigData,
+  invalidateConfigCache,
+} = require("../utils/configGuard");
+const { forceLogoutUser } = require("../utils/socketManager");
 
 const generateAdminToken = (admin) => {
-  const secret = process.env.ADMIN_JWT_SECRET || process.env.JWT_SECRET || "default_admin_secret_key_123!";
+  const secret = process.env.ADMIN_JWT_SECRET || process.env.JWT_SECRET;
   return jwt.sign(
     {
       id: admin._id,
@@ -83,7 +83,11 @@ const getConfigFromDbOrSeed = async (category) => {
       updatedAt: new Date(),
     });
   }
-  return doc ? doc.data : defaultConfigs[category] || null;
+  const data = doc ? doc.data : defaultConfigs[category] || null;
+  if ((category === "features" || category === "together_games") && data && defaultConfigs[category]) {
+    return { ...defaultConfigs[category], ...data };
+  }
+  return data;
 };
 
 // ==========================================
@@ -338,7 +342,7 @@ exports.updateConfigByCategory = async (req, res) => {
     );
 
     // Invalidate public cached config
-    cachedPublicConfig = null;
+    invalidateConfigCache();
 
     // Log the change in Audit Log
     await AdminAuditLog.create({
@@ -426,7 +430,7 @@ exports.resetConfigByCategory = async (req, res) => {
     );
 
     // Invalidate public cached config
-    cachedPublicConfig = null;
+    invalidateConfigCache();
 
     // Log the change in Audit Log
     await AdminAuditLog.create({
@@ -458,6 +462,12 @@ exports.resetConfigByCategory = async (req, res) => {
         req.io.emit("features:updated", updatedDoc.data);
       } else if (category === "animated_bg") {
         req.io.emit("animated_bg:updated", updatedDoc.data);
+      } else if (category === "mobile_app") {
+        req.io.emit("mobile_app:updated", updatedDoc.data);
+      } else if (category === "together_games") {
+        req.io.emit("together_games:updated", updatedDoc.data);
+      } else if (category === "couple_activities") {
+        req.io.emit("couple_activities:updated", updatedDoc.data);
       }
     }
 
@@ -480,27 +490,13 @@ exports.resetConfigByCategory = async (req, res) => {
 // ==========================================
 exports.getPublicConfig = async (req, res) => {
   try {
-    const now = Date.now();
-    if (cachedPublicConfig && now - lastCacheTime < CACHE_TTL_MS) {
-      return res.json(cachedPublicConfig);
-    }
+    const payload = await getPublicConfigData();
 
-    const categories = ["features", "themes", "animated_bg", "together_games", "couple_activities", "mobile_app"];
-    const payload = {};
-    for (const cat of categories) {
-      payload[cat] = await getConfigFromDbOrSeed(cat);
-    }
-
-    const responseData = {
+    return res.json({
       success: true,
       timestamp: new Date().toISOString(),
       config: payload,
-    };
-
-    cachedPublicConfig = responseData;
-    lastCacheTime = now;
-
-    return res.json(responseData);
+    });
   } catch (error) {
     console.error("Get Public Config Error:", error);
     // Fall back to default static config
@@ -794,8 +790,8 @@ exports.getUserById = async (req, res) => {
     let activityCount = 0;
     try {
       const UserApiActivity = require("../models/UserApiActivity");
-      activityCount = await UserApiActivity.countDocuments({ user: user._id });
-    } catch {}
+      activityCount = await UserApiActivity.countDocuments({ userId: user._id });
+    } catch { }
 
     return res.json({
       success: true,
@@ -837,6 +833,15 @@ exports.updateUserStatus = async (req, res) => {
     }
 
     await user.save();
+
+    if (isSuspended === true && req.io) {
+      forceLogoutUser(
+        req.io,
+        user._id,
+        "ACCOUNT_SUSPENDED",
+        suspendedReason || "Your account has been suspended by an administrator."
+      );
+    }
 
     await AdminAuditLog.create({
       adminId: req.admin ? req.admin._id : null,
@@ -957,6 +962,15 @@ exports.resetUserPassword = async (req, res) => {
     user.password = newPassword;
     await user.save(); // pre-save will bcrypt hash it
 
+    if (req.io) {
+      forceLogoutUser(
+        req.io,
+        user._id,
+        "PASSWORD_RESET",
+        "Your password was reset by an administrator. Please sign in again."
+      );
+    }
+
     await AdminAuditLog.create({
       adminId: req.admin ? req.admin._id : null,
       adminEmail: req.admin ? req.admin.email : "admin",
@@ -990,6 +1004,15 @@ exports.deleteUser = async (req, res) => {
     }
 
     await User.findByIdAndDelete(id);
+
+    if (req.io) {
+      forceLogoutUser(
+        req.io,
+        id,
+        "ACCOUNT_DELETED",
+        "Your account has been deleted by an administrator."
+      );
+    }
 
     await AdminAuditLog.create({
       adminId: req.admin ? req.admin._id : null,

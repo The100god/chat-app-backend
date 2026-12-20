@@ -35,7 +35,6 @@ const AdminAuditLogSchema = new mongoose.Schema({
     type: Date,
     required: true,
     default: () => new Date(Date.now() + 15 * 24 * 60 * 60 * 1000),
-    index: { expires: 0 },
   },
 });
 

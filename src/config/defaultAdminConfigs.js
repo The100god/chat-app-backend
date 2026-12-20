@@ -5,6 +5,7 @@ module.exports = {
     feature_voice_notes: { name: "Voice Messages", enabled: true, platform: "all", description: "Audio recording and playback" },
     feature_media_sharing: { name: "Media & Attachments", enabled: true, platform: "all", description: "Images, videos, and files" },
     feature_together_hub: { name: "Together Hub", enabled: true, platform: "all", description: "Shared activities, games & media co-streaming" },
+    feature_game_point_locks: { name: "Game Point Locks", enabled: true, platform: "all", description: "Lock/unlock games based on pair points. Turn off to unlock all games without points." },
     feature_animated_bg: { name: "Animated Background", enabled: true, platform: "all", description: "Floating emojis & custom text background" },
     feature_app_lock: { name: "App Lock PIN", enabled: true, platform: "mobile", description: "Mobile security PIN and biometric lock" },
     feature_calls_audio: { name: "Audio Calling", enabled: true, platform: "all", description: "Peer-to-peer WebRTC voice calls" },
@@ -92,6 +93,7 @@ module.exports = {
     drawing: { id: "drawing", title: "Drawing Canvas & Guess", category: "creative", enabled: true, minPlayers: 2, maxPlayers: 8, order: 5 },
     quiz: { id: "quiz", title: "Trivia Quiz", category: "trivia", enabled: true, minPlayers: 2, maxPlayers: 8, order: 6 },
     pakdam_pakdai: { id: "pakdam_pakdai", title: "Pakdam Pakdai (Tag)", category: "arcade", enabled: true, minPlayers: 2, maxPlayers: 6, order: 7 },
+    match_draw: { id: "match_draw", title: "Match & Draw", category: "cards", enabled: true, minPlayers: 2, maxPlayers: 2, order: 8 },
   },
 
   couple_activities: {

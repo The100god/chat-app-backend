@@ -1,8 +1,5 @@
-const app = require('./app');
-const {createServer} = require("http");
+const app = require("./app");
 
-const PORT = process.env.PORT || 5000;
-const httpServer = createServer(app);
-httpServer.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+// src/app.js already creates and starts the HTTP + Socket.IO server on PORT.
+// Keeping this entrypoint thin avoids EADDRINUSE duplicate listen errors.
+module.exports = app;

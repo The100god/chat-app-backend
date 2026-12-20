@@ -12,6 +12,8 @@ const Group = require("../models/Group");
 const GroupMessage = require("../models/GroupMessage");
 const { sendPushNotification } = require("./webPushHelper");
 const { recordSocketActivity } = require("./activityLoggerService");
+const { isGameAllowed, isActivityAllowed, getPublicConfigData, isFeatureEnabled } = require("./configGuard");
+const { registerCardSocketHandlers } = require("./cardSocketHandler");
 const {
   applyGamificationLevelToRoom,
   finalizeGameMatch,
@@ -62,6 +64,16 @@ const {
   moveCatchPartnerPlayer,
   nextCatchPartnerRound,
   restartCatchPartnerGame,
+  swapMatchDrawFirstTurn,
+  startMatchDrawGame,
+  playMatchDrawCard,
+  drawMatchDrawCard,
+  passMatchDrawTurn,
+  restartMatchDrawGame,
+  getMatchDrawPrivateState,
+  pauseRoomGame,
+  resumeRoomGame,
+  setSwitchingGame,
   submitActivityAnswer,
   nextActivityPrompt,
   selectTruthOrDare,
@@ -80,45 +92,63 @@ const disconnectTimers = new Map(); // userId -> setTimeout ID
 
 const initializeSocket = (io) => {
   io.on("connection", (socket) => {
+    // Register Match & Draw / Card Games real-time handlers
+    registerCardSocketHandlers(io, socket, { users });
+
     // Auto-register user if userId was provided in handshake auth or query
     const handshakeUserId = socket.handshake.auth?.userId || socket.handshake.query?.userId;
     if (handshakeUserId) {
       const hIdStr = String(handshakeUserId);
-      socket.userId = hIdStr;
-      socket.join(hIdStr);
-      users.set(hIdStr, socket.id);
-      onlineUsers.add(hIdStr);
+      // Enforce suspension check on handshake
+      User.findById(hIdStr)
+        .select("isSuspended suspendedReason")
+        .lean()
+        .then((u) => {
+          if (u && u.isSuspended) {
+            socket.emit("auth:force_logout", {
+              reason: "ACCOUNT_SUSPENDED",
+              message: u.suspendedReason || "Your account has been suspended by an administrator.",
+            });
+            socket.disconnect(true);
+            return;
+          }
+          socket.userId = hIdStr;
+          socket.join(hIdStr);
+          users.set(hIdStr, socket.id);
+          onlineUsers.add(hIdStr);
 
-      if (!userSockets.has(hIdStr)) {
-        userSockets.set(hIdStr, new Set());
-      }
-      userSockets.get(hIdStr).add(socket.id);
+          if (!userSockets.has(hIdStr)) {
+            userSockets.set(hIdStr, new Set());
+          }
+          userSockets.get(hIdStr).add(socket.id);
 
-      if (disconnectTimers.has(hIdStr)) {
-        clearTimeout(disconnectTimers.get(hIdStr));
-        disconnectTimers.delete(hIdStr);
-      }
+          if (disconnectTimers.has(hIdStr)) {
+            clearTimeout(disconnectTimers.get(hIdStr));
+            disconnectTimers.delete(hIdStr);
+          }
 
-      Group.find({ groupMember: hIdStr })
-        .select("_id")
-        .then((userGroups) => {
-          userGroups.forEach((g) => {
-            socket.join(g._id.toString());
-          });
+          Group.find({ groupMember: hIdStr })
+            .select("_id")
+            .then((userGroups) => {
+              userGroups.forEach((g) => {
+                socket.join(g._id.toString());
+              });
+            })
+            .catch((err) => console.error("Error auto-joining user groups on handshake:", err));
+
+          io.emit("getOnlineUsers", Array.from(onlineUsers));
+          io.emit("onlineUsers", Array.from(onlineUsers));
+          io.emit("userOnline", hIdStr);
+          io.emit("userOnline", { userId: hIdStr });
+
+          recordSocketActivity({
+            socket,
+            action: "socket.connected",
+            outcome: "success",
+            metadata: { userId: hIdStr },
+          }).catch(() => {});
         })
-        .catch((err) => console.error("Error auto-joining user groups on handshake:", err));
-
-      io.emit("getOnlineUsers", Array.from(onlineUsers));
-      io.emit("onlineUsers", Array.from(onlineUsers));
-      io.emit("userOnline", hIdStr);
-      io.emit("userOnline", { userId: hIdStr });
-
-      recordSocketActivity({
-        socket,
-        action: "socket.connected",
-        outcome: "success",
-        metadata: { userId: hIdStr },
-      }).catch(() => {});
+        .catch(() => {});
     }
 
     socket.on("join", (userId) => {
@@ -354,6 +384,22 @@ const initializeSocket = (io) => {
     });
     socket.on("stopTyping", ({ receiverId, userId }) => {
       io.to(receiverId).emit("stopTyping", userId);
+    });
+
+    socket.on("groupTyping", ({ groupId, userId, senderName }) => {
+      if (!groupId || !userId) return;
+      socket.to(String(groupId)).emit("groupTyping", {
+        groupId: String(groupId),
+        userId: String(userId),
+        senderName: senderName || null,
+      });
+    });
+    socket.on("groupStopTyping", ({ groupId, userId }) => {
+      if (!groupId || !userId) return;
+      socket.to(String(groupId)).emit("groupStopTyping", {
+        groupId: String(groupId),
+        userId: String(userId),
+      });
     });
 
     socket.on("messagesRead", async ({ chatId, readerId, senderId }) => {
@@ -905,6 +951,26 @@ const initializeSocket = (io) => {
       const userId = getSocketUserId(socket, users);
       if (!userId) return socket.emit("together:error", { message: "Not authenticated" });
 
+      const config = await getPublicConfigData();
+      if (!isFeatureEnabled(config?.features, "feature_together_hub")) {
+        return socket.emit("together:error", {
+          code: "FEATURE_DISABLED",
+          message: "Together Hub is currently disabled by administrator.",
+        });
+      }
+      if (type === "game" && gameId) {
+        const check = await isGameAllowed(gameId);
+        if (!check.allowed) {
+          return socket.emit("together:error", { code: "FEATURE_DISABLED", message: check.reason });
+        }
+      }
+      if (type === "activity" && gameId) {
+        const check = await isActivityAllowed(gameId);
+        if (!check.allowed) {
+          return socket.emit("together:error", { code: "FEATURE_DISABLED", message: check.reason });
+        }
+      }
+
       const result = createRoom(userId, type, gameId);
       if (result.error) return socket.emit("together:error", { message: result.error });
 
@@ -918,16 +984,21 @@ const initializeSocket = (io) => {
         try {
           const isFriend = await validateFriendship(userId, targetUserId);
           if (isFriend) {
-            const hostUser = await User.findById(userId).select("username profilePic");
-
-            io.to(targetUserId.toString()).emit("together:inviteReceived", {
+            const hostUser = await User.findById(userId).select("username name profilePic");
+            const invitePayload = {
               roomId: result.room.roomId,
               roomType: type,
               gameId: gameId || "tictactoe",
               hostId: userId.toString(),
-              hostUsername: hostUser?.username || "Friend",
+              hostUsername: hostUser?.name || hostUser?.username || "Friend",
               hostProfilePic: hostUser?.profilePic,
-            });
+            };
+
+            const targetIdStr = String(targetUserId);
+            io.to(targetIdStr).emit("together:inviteReceived", invitePayload);
+            // Refresh target's rejoinable rooms list immediately as a backup
+            const rejoinList = await getRejoinableRoomsForUser(targetIdStr);
+            io.to(targetIdStr).emit("together:rejoinableRooms", rejoinList);
 
             sendPushNotification(targetUserId, {
               title: "Chugli Together Invite",
@@ -972,6 +1043,10 @@ const initializeSocket = (io) => {
       socket.join(roomSocketId);
       io.to(roomSocketId).emit("together:joined", { userId, room: result.room });
       io.to(roomSocketId).emit("together:state", result.room);
+      if (result.room.gameId === "match_draw") {
+        const priv = getMatchDrawPrivateState(roomId, userId);
+        if (priv) socket.emit("together:matchDraw:privateState", { roomId, privateState: priv });
+      }
     });
 
     socket.on("together:leave", async ({ roomId }) => {
@@ -1008,6 +1083,10 @@ const initializeSocket = (io) => {
       const roomSocketId = `together:${roomId}`;
       io.to(roomSocketId).emit("together:closed", { roomId, reason: "host_closed" });
       io.emit("together:roomClosed", { roomId });
+      for (const pid of result.participants || []) {
+        io.to(String(pid)).emit("together:state", null);
+      }
+      socket.emit("together:state", null);
       // Force all sockets to leave the room channel
       io.in(roomSocketId).socketsLeave(roomSocketId);
     });
@@ -1040,9 +1119,112 @@ const initializeSocket = (io) => {
       io.in(roomSocketId).socketsLeave(roomSocketId);
     });
 
+    // ─── Match & Draw (Card Game inside TogetherRoom) ───
+    const emitMatchDrawPrivateAll = (roomId, participants = []) => {
+      for (const uid of participants) {
+        const priv = getMatchDrawPrivateState(roomId, uid);
+        if (priv) io.to(String(uid)).emit("together:matchDraw:privateState", { roomId, privateState: priv });
+      }
+    };
+
+    socket.on("together:matchDraw:swapFirstTurn", ({ roomId, firstPlayerSelection }) => {
+      const userId = getSocketUserId(socket, users);
+      if (!userId) return;
+      const result = swapMatchDrawFirstTurn(roomId, userId, firstPlayerSelection);
+      if (result.error) return socket.emit("together:error", { message: result.error });
+      io.to(`together:${roomId}`).emit("together:state", result.room);
+    });
+
+    socket.on("together:matchDraw:startGame", async ({ roomId }) => {
+      const userId = getSocketUserId(socket, users);
+      if (!userId) return;
+      const result = startMatchDrawGame(roomId, userId);
+      if (result.error) return socket.emit("together:error", { message: result.error });
+      await applyGamificationLevelToRoom(result.room);
+      io.to(`together:${roomId}`).emit("together:state", result.room);
+      emitMatchDrawPrivateAll(roomId, result.participants);
+    });
+
+    socket.on("together:matchDraw:playCard", async ({ roomId, cardInstanceId }) => {
+      const userId = getSocketUserId(socket, users);
+      if (!userId) return;
+      const result = playMatchDrawCard(roomId, userId, cardInstanceId);
+      if (result.error) return socket.emit("together:error", { message: result.error, code: result.code });
+      io.to(`together:${roomId}`).emit("together:state", result.room);
+      emitMatchDrawPrivateAll(roomId, result.participants);
+      if (result.finished) {
+        await finalizeGameMatch(roomId, io);
+      }
+    });
+
+    socket.on("together:matchDraw:drawCard", async ({ roomId }) => {
+      const userId = getSocketUserId(socket, users);
+      if (!userId) return;
+      const result = drawMatchDrawCard(roomId, userId);
+      if (result.error) return socket.emit("together:error", { message: result.error, code: result.code });
+      io.to(`together:${roomId}`).emit("together:state", result.room);
+      emitMatchDrawPrivateAll(roomId, result.participants);
+      if (result.finished) {
+        await finalizeGameMatch(roomId, io);
+      }
+    });
+
+    socket.on("together:matchDraw:passTurn", ({ roomId }) => {
+      const userId = getSocketUserId(socket, users);
+      if (!userId) return;
+      const result = passMatchDrawTurn(roomId, userId);
+      if (result.error) return socket.emit("together:error", { message: result.error, code: result.code });
+      io.to(`together:${roomId}`).emit("together:state", result.room);
+      emitMatchDrawPrivateAll(roomId, result.participants);
+    });
+
+    socket.on("together:matchDraw:restart", ({ roomId }) => {
+      const userId = getSocketUserId(socket, users);
+      if (!userId) return;
+      const result = restartMatchDrawGame(roomId, userId);
+      if (result.error) return socket.emit("together:error", { message: result.error });
+      io.to(`together:${roomId}`).emit("together:state", result.room);
+    });
+
+    socket.on("together:pause", ({ roomId, reason }) => {
+      const userId = getSocketUserId(socket, users);
+      if (!userId) return;
+      const result = pauseRoomGame(roomId, userId, reason || "Viewing Rules");
+      if (result.error) return;
+      io.to(`together:${roomId}`).emit("together:state", result.room);
+    });
+
+    socket.on("together:resume", ({ roomId }) => {
+      const userId = getSocketUserId(socket, users);
+      if (!userId) return;
+      const result = resumeRoomGame(roomId, userId);
+      if (result.error) return;
+      io.to(`together:${roomId}`).emit("together:state", result.room);
+    });
+
+    socket.on("together:switchingGame", ({ roomId, isSwitching }) => {
+      const userId = getSocketUserId(socket, users);
+      if (!userId) return;
+      const result = setSwitchingGame(roomId, userId, Boolean(isSwitching));
+      if (result.error) return;
+      io.to(`together:${roomId}`).emit("together:state", result.room);
+    });
+
+    socket.on("together:matchDraw:requestPrivate", ({ roomId }) => {
+      const userId = getSocketUserId(socket, users);
+      if (!userId) return;
+      const priv = getMatchDrawPrivateState(roomId, userId);
+      if (priv) socket.emit("together:matchDraw:privateState", { roomId, privateState: priv });
+    });
+
     socket.on("together:switchGame", async ({ roomId, gameId }) => {
       const userId = getSocketUserId(socket, users);
       if (!userId) return socket.emit("together:error", { message: "Not authenticated" });
+
+      const check = await isGameAllowed(gameId);
+      if (!check.allowed) {
+        return socket.emit("together:error", { code: "FEATURE_DISABLED", message: check.reason });
+      }
 
       const result = switchGame(roomId, userId, gameId);
       if (result.error) return socket.emit("together:error", { message: result.error });
@@ -1638,6 +1820,12 @@ const initializeSocket = (io) => {
 
       if (disconnectedUserId) {
         const uIdStr = String(disconnectedUserId);
+        recordSocketActivity({
+          socket,
+          action: "socket.disconnected",
+          outcome: "success",
+          metadata: { userId: uIdStr },
+        }).catch(() => {});
         const sSet = userSockets.get(uIdStr);
         if (sSet) {
           sSet.delete(socket.id);
@@ -1685,4 +1873,26 @@ const initializeSocket = (io) => {
   });
 };
 
-module.exports = { initializeSocket };
+function forceLogoutUser(io, userId, reason = "ACCOUNT_SUSPENDED", message = "Your session was terminated by an administrator.") {
+  if (!io || !userId) return;
+  const uIdStr = String(userId);
+  io.to(uIdStr).emit("auth:force_logout", { reason, message });
+  const sSet = userSockets.get(uIdStr);
+  if (sSet) {
+    for (const sockId of Array.from(sSet)) {
+      const sock = io.sockets.sockets.get(sockId);
+      if (sock) {
+        sock.disconnect(true);
+      }
+    }
+    userSockets.delete(uIdStr);
+  }
+  users.delete(uIdStr);
+  onlineUsers.delete(uIdStr);
+  io.emit("getOnlineUsers", Array.from(onlineUsers));
+  io.emit("onlineUsers", Array.from(onlineUsers));
+  io.emit("userOffline", uIdStr);
+  io.emit("userOffline", { userId: uIdStr });
+}
+
+module.exports = { initializeSocket, forceLogoutUser };

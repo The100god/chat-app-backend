@@ -183,6 +183,8 @@ function initGameRoomState(room, gameId, hostId) {
     };
   } else if (gameId === "catchpartner") {
     initCatchPartnerRoomState(room, hostId);
+  } else if (gameId === "match_draw") {
+    initMatchDrawRoomState(room, hostId);
   }
 }
 
@@ -198,6 +200,12 @@ function switchGame(roomId, userId, newGameId) {
   }
 
   room.type = "game";
+  room.state.isPaused = false;
+  room.state.pausedAt = null;
+  room.state.pausedBy = null;
+  room.state.pauseReason = null;
+  room.state.isSwitchingGame = false;
+  room.state.switchingGameBy = null;
   initGameRoomState(room, newGameId, room.hostId);
 
   return { room: serializeRoom(room) };
@@ -333,21 +341,33 @@ function joinRoom(roomId, userId) {
  */
 function leaveRoom(roomId, userId) {
   const room = rooms.get(roomId);
+  const uid = String(userId);
   if (!room) {
+    if (String(userRooms.get(uid) || "") === String(roomId)) {
+      userRooms.delete(uid);
+    }
     return { error: "Room not found" };
   }
 
-  if (!room.participants.has(userId)) {
+  const isMember = Array.from(room.participants).some((p) => String(p) === uid);
+  if (!isMember) {
+    if (String(userRooms.get(uid) || "") === String(roomId)) {
+      userRooms.delete(uid);
+    }
     return { error: "You are not in this room" };
   }
 
-  room.participants.delete(userId);
+  for (const p of Array.from(room.participants)) {
+    if (String(p) === uid) room.participants.delete(p);
+  }
+  userRooms.delete(uid);
   userRooms.delete(userId);
 
   // If host leaves, close the room entirely
-  if (userId === room.hostId) {
+  if (uid === String(room.hostId)) {
     // Clean up remaining participants
     for (const pid of room.participants) {
+      userRooms.delete(String(pid));
       userRooms.delete(pid);
     }
     destroyRoom(roomId);
@@ -397,6 +417,7 @@ function destroyRoom(roomId) {
       if (room.state.drawing) room.state.drawing.comments = [];
       if (room.state.quiz) room.state.quiz.comments = [];
       if (room.state.catchPartner) room.state.catchPartner.comments = [];
+      if (room.state.matchDraw) room.state.matchDraw.comments = [];
       if (room.state.activity) room.state.activity.comments = [];
     }
   }
@@ -404,6 +425,18 @@ function destroyRoom(roomId) {
   if (catchPartnerTimers.has(roomId)) {
     clearInterval(catchPartnerTimers.get(roomId));
     catchPartnerTimers.delete(roomId);
+  }
+
+  // Purge authoritative Match & Draw server-only state
+  if (typeof matchDrawServerStates !== "undefined") {
+    matchDrawServerStates.delete(roomId);
+  }
+
+  // Ensure no stale userRooms entries point back to this destroyed room
+  for (const [uid, rId] of Array.from(userRooms.entries())) {
+    if (String(rId) === String(roomId)) {
+      userRooms.delete(uid);
+    }
   }
 
   rooms.delete(roomId);
@@ -420,11 +453,16 @@ function destroyRoom(roomId) {
  */
 function closeRoom(roomId, requesterId) {
   const room = rooms.get(roomId);
+  const reqId = String(requesterId);
   if (!room) {
+    // Clean any stale mapping pointing to this missing room
+    if (String(userRooms.get(reqId) || "") === String(roomId)) {
+      userRooms.delete(reqId);
+    }
     return { error: "Room not found" };
   }
 
-  if (room.hostId !== requesterId) {
+  if (String(room.hostId) !== reqId) {
     return { error: "Only the host can close the room" };
   }
 
@@ -432,6 +470,7 @@ function closeRoom(roomId, requesterId) {
 
   // Clean up all participants
   for (const pid of participants) {
+    userRooms.delete(String(pid));
     userRooms.delete(pid);
   }
   
@@ -530,6 +569,7 @@ async function getRejoinableRoomsForUser(userId) {
         result.push({
           roomId: room.roomId,
           roomType: room.type,
+          gameId: room.gameId || undefined,
           hostId: room.hostId.toString(),
           hostUsername: hostUser?.username || "Friend",
           hostProfilePic: hostUser?.profilePic,
@@ -1806,6 +1846,10 @@ function startCatchPartnerTimer(roomId, io) {
       return;
     }
 
+    if (room.state.isPaused) {
+      return;
+    }
+
     cp.timer -= 1;
 
     // Timer finished -> Runner wins round!
@@ -2125,6 +2169,7 @@ async function finalizeGameMatch(roomId, io) {
     room.state.memoryMatch ? "memoryMatch" :
     room.state.rps ? "rps" :
     room.state.catchPartner ? "catchPartner" :
+    room.state.matchDraw ? "matchDraw" :
     room.state.quiz ? "quiz" : null;
 
   if (!gameKey) return null;
@@ -2251,4 +2296,225 @@ module.exports = {
   updateWatchState,
   initMusicRoomState,
   updateMusicState,
+  initMatchDrawRoomState,
+  swapMatchDrawFirstTurn,
+  startMatchDrawGame,
+  playMatchDrawCard,
+  drawMatchDrawCard,
+  passMatchDrawTurn,
+  restartMatchDrawGame,
+  getMatchDrawPrivateState,
+  pauseRoomGame,
+  resumeRoomGame,
+  setSwitchingGame,
 };
+
+// ═══════════════════════════════════════════════════
+// Match & Draw (Card Game) — Integrated into TogetherRoom
+// Full deck & both hands stay strictly server-side in matchDrawServerStates.
+// ═══════════════════════════════════════════════════
+const matchDrawEngine = require("../games/cards/matchDrawEngine");
+const matchDrawServerStates = new Map(); // roomId -> authoritative engine state
+
+function initMatchDrawRoomState(room, hostId) {
+  const participants = Array.from(room.participants || [hostId]).map(String);
+  const p2 = participants.find((id) => id !== String(hostId)) || null;
+  matchDrawServerStates.delete(room.roomId);
+  room.state.matchDraw = {
+    status: p2 ? "setup" : "waiting",
+    firstPlayerSelection: "host", // "host" | "guest" | "random"
+    activeCard: null,
+    discardCount: 0,
+    drawCount: 0,
+    handCounts: {},
+    currentTurnUserId: String(hostId),
+    turnNumber: 0,
+    hasPendingDrawnCard: false,
+    lastAction: null,
+    winnerUserId: null,
+    result: null,
+    comments: [],
+  };
+}
+
+function swapMatchDrawFirstTurn(roomId, userId, firstPlayerSelection) {
+  const room = rooms.get(roomId);
+  if (!room) return { error: "Room not found" };
+  if (!room.participants.has(userId)) return { error: "Unauthorized" };
+  if (!room.state.matchDraw) initMatchDrawRoomState(room, room.hostId);
+  if (!["host", "guest", "random"].includes(firstPlayerSelection)) {
+    return { error: "Invalid first player option" };
+  }
+  room.state.matchDraw.firstPlayerSelection = firstPlayerSelection;
+  return { room: serializeRoom(room) };
+}
+
+function startMatchDrawGame(roomId, userId) {
+  const room = rooms.get(roomId);
+  if (!room) return { error: "Room not found" };
+  if (!room.participants.has(userId)) return { error: "Unauthorized" };
+  const participants = Array.from(room.participants).map(String);
+  if (participants.length < 2) return { error: "Waiting for your partner to join" };
+
+  const sel = room.state.matchDraw?.firstPlayerSelection || "host";
+  const host = String(room.hostId);
+  const guest = participants.find((id) => id !== host) || host;
+  const firstPlayerUserId =
+    sel === "guest" ? guest : sel === "random" ? (crypto.randomInt(0, 2) === 0 ? host : guest) : host;
+
+  const engineState = matchDrawEngine.createInitialState({
+    participantUserIds: participants,
+    firstPlayerUserId,
+    rules: matchDrawEngine.DEFAULT_RULES,
+  });
+  matchDrawServerStates.set(roomId, engineState);
+  room.state.matchDraw = {
+    ...matchDrawEngine.buildPublicState(engineState, participants),
+    firstPlayerSelection: sel,
+    turnStartedAt: Date.now(),
+    timeSec: matchDrawEngine.DEFAULT_RULES.turnTimeoutSec || 30,
+    comments: room.state.matchDraw?.comments || [],
+  };
+  return { room: serializeRoom(room), participants };
+}
+
+function applyMatchDrawRoomAction(roomId, userId, action) {
+  const room = rooms.get(roomId);
+  if (!room) return { error: "Room not found" };
+  if (!room.participants.has(userId)) return { error: "Unauthorized" };
+  const prevState = matchDrawServerStates.get(roomId);
+  if (!prevState) return { error: "Game has not started yet" };
+
+  const participants = Array.from(room.participants).map(String);
+  const res = matchDrawEngine.applyAction(prevState, participants, userId, action);
+  if (res.error) return { error: res.error, code: res.code };
+
+  matchDrawServerStates.set(roomId, res.state);
+  const pub = matchDrawEngine.buildPublicState(res.state, participants);
+  room.state.matchDraw = {
+    ...pub,
+    firstPlayerSelection: room.state.matchDraw?.firstPlayerSelection || "host",
+    turnStartedAt: Date.now(),
+    timeSec: room.state.matchDraw?.timeSec || matchDrawEngine.DEFAULT_RULES.turnTimeoutSec || 30,
+    comments: room.state.matchDraw?.comments || [],
+  };
+
+  let gamificationResult = null;
+  if (res.state.status === "finished") {
+    gamificationResult = {
+      winnerId: res.state.winnerUserId,
+      isDraw: !res.state.winnerUserId,
+    };
+  }
+
+  return {
+    room: serializeRoom(room),
+    participants,
+    finished: res.state.status === "finished",
+    winnerId: res.state.winnerUserId,
+    isDraw: !res.state.winnerUserId,
+    gamificationResult,
+  };
+}
+
+function playMatchDrawCard(roomId, userId, cardInstanceId) {
+  return applyMatchDrawRoomAction(roomId, userId, { type: "play", cardInstanceId });
+}
+
+function drawMatchDrawCard(roomId, userId) {
+  return applyMatchDrawRoomAction(roomId, userId, { type: "draw" });
+}
+
+function passMatchDrawTurn(roomId, userId) {
+  return applyMatchDrawRoomAction(roomId, userId, { type: "pass" });
+}
+
+function restartMatchDrawGame(roomId, userId) {
+  const room = rooms.get(roomId);
+  if (!room) return { error: "Room not found" };
+  if (!room.participants.has(userId)) return { error: "Unauthorized" };
+  initMatchDrawRoomState(room, room.hostId);
+  return { room: serializeRoom(room) };
+}
+
+function getMatchDrawPrivateState(roomId, userId) {
+  const engineState = matchDrawServerStates.get(roomId);
+  if (!engineState) return null;
+  return matchDrawEngine.buildPrivateState(engineState, String(userId));
+}
+
+function getActiveSubGameState(room) {
+  if (!room || !room.state) return null;
+  const map = {
+    tictactoe: "ticTacToe",
+    connect4: "connect4",
+    memory: "memoryMatch",
+    rps: "rps",
+    catchpartner: "catchPartner",
+    quiz: "quiz",
+    drawing: "drawing",
+    match_draw: "matchDraw",
+  };
+  const key = map[room.gameId];
+  return key ? room.state[key] : null;
+}
+
+function pauseRoomGame(roomId, userId, reason = "Viewing Rules") {
+  const room = rooms.get(roomId);
+  if (!room) return { error: "Room not found" };
+  if (!room.participants.has(userId) && !Array.from(room.participants).some((p) => String(p) === String(userId))) {
+    return { error: "Unauthorized" };
+  }
+  if (!room.state.isPaused) {
+    room.state.isPaused = true;
+    room.state.pausedAt = Date.now();
+    room.state.pausedBy = String(userId);
+    room.state.pauseReason = reason;
+  }
+  return { room: serializeRoom(room) };
+}
+
+function resumeRoomGame(roomId, userId) {
+  const room = rooms.get(roomId);
+  if (!room) return { error: "Room not found" };
+  if (!room.participants.has(userId) && !Array.from(room.participants).some((p) => String(p) === String(userId))) {
+    return { error: "Unauthorized" };
+  }
+  // Only the player who paused the game can resume it
+  if (room.state.isPaused && room.state.pausedBy && String(room.state.pausedBy) !== String(userId)) {
+    return { error: "Only the player reading rules can resume the game" };
+  }
+  if (room.state.isPaused && room.state.pausedAt) {
+    const pausedMs = Math.max(0, Date.now() - room.state.pausedAt);
+    const sub = getActiveSubGameState(room);
+    if (sub) {
+      if (typeof sub.turnStartedAt === "number") sub.turnStartedAt += pausedMs;
+      if (typeof sub.roundStartedAt === "number") sub.roundStartedAt += pausedMs;
+    }
+    if (typeof room.state.turnStartedAt === "number") {
+      room.state.turnStartedAt += pausedMs;
+    }
+  }
+  room.state.isPaused = false;
+  room.state.pausedAt = null;
+  room.state.pausedBy = null;
+  room.state.pauseReason = null;
+  return { room: serializeRoom(room) };
+}
+
+function setSwitchingGame(roomId, userId, isSwitching) {
+  const room = rooms.get(roomId);
+  if (!room) return { error: "Room not found" };
+  if (!room.participants.has(userId) && !Array.from(room.participants).some((p) => String(p) === String(userId))) {
+    return { error: "Unauthorized" };
+  }
+  const uid = String(userId);
+  if (isSwitching) {
+    room.state.isSwitchingGame = true;
+    room.state.switchingGameBy = uid;
+  } else if (!room.state.switchingGameBy || String(room.state.switchingGameBy) === uid) {
+    room.state.isSwitchingGame = false;
+    room.state.switchingGameBy = null;
+  }
+  return { room: serializeRoom(room) };
+}
