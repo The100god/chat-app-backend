@@ -42,12 +42,27 @@ const seedDefaultAdminIfNeeded = async () => {
   try {
     const adminEmails = getAdminEmails();
     if (adminEmails.length === 0) return;
+    const tempPassword = (process.env.ADMIN_TEMP_PASSWORD || "").trim();
 
     for (const email of adminEmails) {
       const user = await User.findOne({ email });
       const admin = await Admin.findOne({ email });
 
-      if (user && !admin) {
+      if (!admin && tempPassword) {
+        // First-time bootstrap only: create super_admin with ADMIN_TEMP_PASSWORD
+        const username = user?.username || email.split("@")[0] || "admin";
+        const created = new Admin({
+          username,
+          email: email.toLowerCase().trim(),
+          password: tempPassword,
+          role: "super_admin",
+          permissions: ["all"],
+          status: "active",
+          failedLoginAttempts: 0,
+        });
+        await created.save();
+        console.log(`🛡️ Super Admin bootstrapped with ADMIN_TEMP_PASSWORD: ${email}`);
+      } else if (user && !admin) {
         // Direct insert to retain existing user password hash
         await Admin.collection.insertOne({
           username: user.username,
@@ -138,13 +153,21 @@ exports.adminLogin = async (req, res) => {
       return res.status(403).json({ success: false, message: `Account is ${admin.status}` });
     }
 
-    // 3. Password Verification (check against user account, fallback to admin account)
+    // 3. Password Verification
+    // - If an Admin record exists, verify strictly against the Admin password
+    //   (so changing the password in Admin Panel permanently invalidates ADMIN_TEMP_PASSWORD).
+    // - If no Admin record exists yet, allow first-time login via ADMIN_TEMP_PASSWORD (for ADMIN_EMAIL)
+    //   or existing User account password.
     let isMatch = false;
-    if (user) {
-      isMatch = await user.matchPassword(password);
-    }
-    if (!isMatch && admin) {
+    const tempPassword = (process.env.ADMIN_TEMP_PASSWORD || "").trim();
+    if (admin) {
       isMatch = await admin.matchPassword(password);
+    } else {
+      if (isEnvAdmin && tempPassword && password === tempPassword) {
+        isMatch = true;
+      } else if (user) {
+        isMatch = await user.matchPassword(password);
+      }
     }
 
     if (!isMatch) {
@@ -157,14 +180,14 @@ exports.adminLogin = async (req, res) => {
 
     // 4. Ensure an Admin document exists and is up to date
     if (!admin) {
-      const username = user?.username || identifier.trim();
-      const userHashedPassword = user?.password;
+      const username = user?.username || targetEmail.split("@")[0] || identifier.trim();
+      const usingTempPassword = isEnvAdmin && tempPassword && password === tempPassword;
 
-      if (userHashedPassword) {
+      if (!usingTempPassword && user?.password) {
         await Admin.collection.insertOne({
           username,
           email: targetEmail,
-          password: userHashedPassword,
+          password: user.password,
           role: "super_admin",
           permissions: ["all"],
           status: "active",
@@ -184,12 +207,6 @@ exports.adminLogin = async (req, res) => {
         await admin.save();
       }
     } else {
-      if (user && user.password && user.password !== admin.password) {
-        await Admin.collection.updateOne(
-          { _id: admin._id },
-          { $set: { password: user.password } }
-        );
-      }
       admin.failedLoginAttempts = 0;
       admin.lastLogin = new Date();
       admin.status = "active";
@@ -204,7 +221,7 @@ exports.adminLogin = async (req, res) => {
     res.cookie("adminToken", token, {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
+      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
 
